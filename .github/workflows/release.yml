@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          go build -ldflags="-s -w -X main.version=$VERSION" -o remind-cursor-rules ./cmd/remind-cursor-rules
+          tar -czvf remind-cursor-rules_${GITHUB_REF_NAME}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz remind-cursor-rules LICENSE README.md
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: remind-cursor-rules_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: remind-cursor-rules_*.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create checksums
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > checksums.txt
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/checksums.txt
+          body: |
+            ## Installation
+
+            ### Homebrew (macOS)
+            ```bash
+            brew tap code-yeongyu/tap
+            brew install remind-cursor-rules
+            ```
+
+            ### Go Install
+            ```bash
+            go install github.com/code-yeongyu/remind-cursor-rules/cmd/remind-cursor-rules@latest
+            ```
+
+            ### Manual Download
+            Download the appropriate binary for your platform from the assets below.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download darwin-arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: remind-cursor-rules_darwin_arm64
+          path: artifacts
+
+      - name: Download darwin-amd64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: remind-cursor-rules_darwin_amd64
+          path: artifacts
+
+      - name: Get checksums
+        id: checksums
+        run: |
+          ARM64_SHA=$(sha256sum artifacts/remind-cursor-rules_${GITHUB_REF_NAME}_darwin_arm64.tar.gz | cut -d ' ' -f 1)
+          AMD64_SHA=$(sha256sum artifacts/remind-cursor-rules_${GITHUB_REF_NAME}_darwin_amd64.tar.gz | cut -d ' ' -f 1)
+          echo "arm64_sha=$ARM64_SHA" >> $GITHUB_OUTPUT
+          echo "amd64_sha=$AMD64_SHA" >> $GITHUB_OUTPUT
+
+      - name: Update Homebrew Formula
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          VERSION=${GITHUB_REF_NAME}
+          VERSION_NUM=${VERSION#v}
+          
+          cat > formula.rb << 'EOF'
+          class RemindCursorRules < Formula
+            desc "Claude Code hook that injects Cursor rules for contextual coding assistance"
+            homepage "https://github.com/code-yeongyu/remind-cursor-rules"
+            version "VERSION_PLACEHOLDER"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/code-yeongyu/remind-cursor-rules/releases/download/vVERSION_PLACEHOLDER/remind-cursor-rules_vVERSION_PLACEHOLDER_darwin_arm64.tar.gz"
+                sha256 "ARM64_SHA_PLACEHOLDER"
+              else
+                url "https://github.com/code-yeongyu/remind-cursor-rules/releases/download/vVERSION_PLACEHOLDER/remind-cursor-rules_vVERSION_PLACEHOLDER_darwin_amd64.tar.gz"
+                sha256 "AMD64_SHA_PLACEHOLDER"
+              end
+            end
+
+            def install
+              bin.install "remind-cursor-rules"
+            end
+
+            test do
+              system "#{bin}/remind-cursor-rules", "--version"
+            end
+          end
+          EOF
+          
+          sed -i "s/VERSION_PLACEHOLDER/$VERSION_NUM/g" formula.rb
+          sed -i "s/ARM64_SHA_PLACEHOLDER/${{ steps.checksums.outputs.arm64_sha }}/g" formula.rb
+          sed -i "s/AMD64_SHA_PLACEHOLDER/${{ steps.checksums.outputs.amd64_sha }}/g" formula.rb
+          
+          git clone https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/code-yeongyu/homebrew-tap.git
+          mkdir -p homebrew-tap/Formula
+          cp formula.rb homebrew-tap/Formula/remind-cursor-rules.rb
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/remind-cursor-rules.rb
+          git commit -m "Update remind-cursor-rules to $VERSION"
+          git push
